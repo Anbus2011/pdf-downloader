@@ -22,8 +22,8 @@ How a download runs:
 
 1. The folder and file name are worked out. If the file already exists and `overwrite` is
    `False`, the call stops with `exists` and nothing is downloaded.
-2. The URL is fetched, following up to 10 redirects. If a [URL rewrite](#url-rewrites) rule
-   matches, the rewritten URL is fetched instead.
+2. The URL is fetched, following up to 10 redirects. If a [URL rewrite](#url-rewrites)
+   applies, the rewritten URL is fetched instead.
 3. The first bytes must be `%PDF-`. If they are not, nothing is written to disk.
 4. The body is streamed to `<name>.pdf.part` in the target folder, and the size limit is
    enforced while streaming.
@@ -52,8 +52,8 @@ apply.
 |---|---|---|
 | `saved` | The file was written. | `path`, `bytes`, `sha256`, `pages`, `final_url`, `http_status`, `content_type` |
 | `exists` | The file is already there and was not replaced. Ask before calling again with `overwrite=True`. | `path`, `bytes`, `modified` |
-| `not_pdf` | The server answered, but not with a PDF: a login page, a bot-challenge page or a broken link. | `http_status`, `content_type`, `final_url`, and `page_title` or `text_snippet` (first 200 characters) |
-| `http_error` | HTTP status outside 2xx. | `http_status`, `content_type`, `final_url`, and `page_title` or `text_snippet` |
+| `not_pdf` | The server answered, but not with a PDF: a login page, a bot-challenge page or a broken link. | `http_status`, `content_type`, `final_url`, `response_headers`, and `page_title` or `text_snippet` (first 200 characters) |
+| `http_error` | HTTP status outside 2xx. | `http_status`, `content_type`, `final_url`, `response_headers`, and `page_title` or `text_snippet` |
 | `too_large` | Bigger than `PDF_MAX_MB`. | `bytes`, `final_url`, `http_status`, `content_type` |
 | `refused` | Folder outside the allowed roots, or a URL that is not allowed. | |
 | `throttled` | A rate limit was reached. No request was made. | `retry_after_s` |
@@ -62,6 +62,11 @@ apply.
 
 `pages` is read with pypdf and is left out if the count cannot be read.
 
+`response_headers` holds the `Server`, `Refresh` and `Content-Length` headers, each only if the
+server sent it, and is left out if it sent none of them. They are a clue to what answered and
+why, most useful when the body is empty and there is no page title. They are only reported: a
+`Refresh` header is never followed. The list is `REPORTED_HEADERS` in `server.py`.
+
 Every result also carries:
 
 - `retry_after_s`: seconds to wait before trying again. It is set for `throttled` and
@@ -69,11 +74,16 @@ Every result also carries:
   `null`.
 - `waited_s`: seconds this call waited to keep requests to one site apart. Usually `0`.
 - `requested_url`: the URL exactly as it was given.
-- `rewritten_url`: the URL that was tried first because a rewrite rule matched, or `null` when
-  no rule matched.
+- `rewritten_url`: the URL that was tried first because a rewrite applied, or `null` when none
+  did. It is set whether or not that try worked; `final_url` is the URL that answered.
+- `rewrite_step`: which rewrite produced `rewritten_url`: `site_rule:<site>` for a
+  [site rule](#site-rules), `embedded_url` for the
+  [embedded-URL unwrap](#embedded-url-unwrap), or `null`.
 - `attempts`: present only when the rewritten URL failed and the original was tried. It lists
-  both tries in order, each with `url`, `status`, `http_status`, `content_type`, `final_url`
-  and `message`. The top-level fields then describe the try of the original URL.
+  both tries in order, each with `url`, `step` (the `rewrite_step` value for the first try,
+  `original` for the second), `status`, `http_status`, `content_type`, `final_url`,
+  `response_headers` and `message`. The top-level fields then describe the try of the original
+  URL.
 
 A site that blocks automated clients shows up as `not_pdf` when it sends a challenge page with
 HTTP 200, and as `http_error` when it sends 403. In both cases the page title is in the result,
@@ -109,10 +119,24 @@ A value that is not a positive number is ignored and the default is used.
 
 ## URL rewrites
 
-Some sites refuse one form of a datasheet link and serve another. `URL_REWRITES`, near the top
-of `server.py`, is a short list of explicit rules that turn the refused form into the working
-one before any request is made. It changes only the URL: the headers and everything else about
-the request stay the same.
+Some datasheet links do not serve the PDF as given, while another form of the same link does.
+A rewrite turns the one into the other before any request is made. It changes only the URL:
+the headers and everything else about the request stay the same. A rewrite works on the text
+of the URL alone. Nothing is read from a page to find a link, and the `%PDF-` check applies to
+whatever comes back.
+
+There are two kinds. Site rules are tried first; the embedded-URL unwrap is tried only when no
+site rule matched. At most one rewrite is applied to a URL, once.
+
+If the rewritten URL ends in `http_error`, `not_pdf` or `error`, the original URL is tried
+once and the result lists both tries under `attempts`. So a call tries at most two URLs. Each
+try has its own `PDF_TIMEOUT_S`, and the second try waits its turn like any other request to
+that site.
+
+### Site rules
+
+`URL_REWRITES`, near the top of `server.py`, is a short list of explicit rules for sites whose
+working form cannot be worked out in general.
 
 | Site | From | To |
 |---|---|---|
@@ -122,11 +146,39 @@ the request stay the same.
   Any other URL is sent as given.
 - For the TDK rule, `<path>` is URL-decoded once and kept below `/system/files/`. A `..`
   segment in it gets `refused`.
-- If the rewritten URL ends in `http_error`, `not_pdf` or `error`, the original URL is tried
-  once and the result lists both tries under `attempts`. Each try has its own `PDF_TIMEOUT_S`,
-  and the second try waits its turn like any other request to that site.
 - To add a site, write a function that takes the split URL and returns the new URL, or `None`
   when it does not apply, and add a `RewriteRule` with a comment naming the site.
+
+### Embedded-URL unwrap
+
+Some links are wrappers that carry the real URL in a query parameter. The link DigiKey gives
+for TI parts is one:
+
+```
+https://www.ti.com/general/docs/suppproductinfo.tsp?distId=10&gotoUrl=https%3A%2F%2Fwww.ti.com%2Flit%2Fgpn%2Ftps2552
+```
+
+A browser is sent on to the `gotoUrl` address. A plain HTTP client gets HTTP 200 with an empty
+page and no redirect, so the result was `not_pdf`. The unwrap rule fetches
+`https://www.ti.com/lit/gpn/tps2552` instead and never requests the wrapper. It needs no entry
+per site.
+
+A wrong guess here could save the wrong PDF, so the rule applies only when all of this holds,
+and otherwise the URL is sent as given:
+
+- Exactly one query parameter has a value that is, as a whole, an absolute `http` or `https`
+  URL. With none, or with two or more, there is no rewrite. The parameter's name does not
+  matter.
+- The path of the link itself does not end in `.pdf`. A link that already names a PDF is
+  never replaced by something in its query.
+- The embedded URL is on the same host as the link (compared without case), or on a host
+  listed in `UNWRAP_ALLOWED_HOSTS` in `server.py`, which is empty. A subdomain is a different
+  host.
+- The embedded URL passes the same checks as any URL given to the tool: no user name or
+  password, at most 2048 characters. It must contain no spaces or backslashes.
+
+The value is URL-decoded once, as any query string is, and its fragment is dropped. The result
+is not unwrapped again, even if it is itself a wrapper.
 
 ## Rate limiting
 
@@ -178,7 +230,8 @@ Accept-Language: en-US,en;q=0.9
 ```
 
 The User-Agent is the `USER_AGENT` constant at the top of `server.py`. There are no other
-bot-detection workarounds.
+bot-detection workarounds. Only HTTP redirects (301, 302, 303, 307, 308) are followed. A
+`Refresh` header, a `<meta>` refresh, a script or a link inside a page is not.
 
 Safety rules:
 

@@ -109,6 +109,12 @@ class MockHandler(BaseHTTPRequestHandler):
         # The opposite: only the "?file=" form works, the direct path is a 404.
         elif path == "/fb/system/files":
             self._send(200, OTHER_PDF_BYTES, pdf)
+        # A wrapper link as TI serves it to a plain client: HTTP 200, HTML, nothing in it.
+        elif path == "/wrapper":
+            self._send(200, b"", {"Content-Type": "text/html;charset=utf-8"})
+        # An empty page whose only pointer to the PDF is a Refresh header.
+        elif path == "/refresh":
+            self._send(200, b"", {"Content-Type": "text/html", "Refresh": "0; url=/ok.pdf"})
         elif path == "/html":
             self._send(200, HTML_BYTES, {"Content-Type": "text/html; charset=utf-8"})
         elif path == "/html-as-pdf":

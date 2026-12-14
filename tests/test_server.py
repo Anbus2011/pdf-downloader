@@ -5,7 +5,9 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
+import httpx
 import pytest
 
 import server
@@ -738,3 +740,272 @@ def test_every_result_carries_requested_and_rewritten_url(mock, area, allow_loop
         assert result["requested_url"] == url
         assert "rewritten_url" in result and result["rewritten_url"] is None
         assert list(result)[0] == "status"
+
+
+# --------------------------------------------------------------------------
+# Embedded-URL unwrap
+# --------------------------------------------------------------------------
+TI_WRAPPER = (
+    "https://www.ti.com/general/docs/suppproductinfo.tsp?distId=10"
+    "&gotoUrl=https%3A%2F%2Fwww.ti.com%2Flit%2Fgpn%2Ftps2552"
+)
+TI = "https://www.ti.com"
+
+
+def wrap(outer: str, inner: str, name: str = "gotoUrl") -> str:
+    """outer with inner added as a fully URL-encoded query parameter."""
+    return f"{outer}{'&' if '?' in outer else '?'}{name}={quote(inner, safe='')}"
+
+
+def test_ti_wrapper_is_unwrapped():
+    assert server.find_rewrite(TI_WRAPPER) == (f"{TI}/lit/gpn/tps2552", "embedded_url")
+    assert server.rewrite_url(TI_WRAPPER) == f"{TI}/lit/gpn/tps2552"
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        # other parameters do not matter, before or after
+        (f"{TI}/w?a=1&u=https%3A%2F%2Fwww.ti.com%2Fa.pdf&b=2", f"{TI}/a.pdf"),
+        # the value may be written without encoding
+        (f"{TI}/w?u=https://www.ti.com/a.pdf", f"{TI}/a.pdf"),
+        # host names are compared without case
+        ("https://WWW.TI.com/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf", f"{TI}/a.pdf"),
+        # only the host has to match, not the scheme
+        (f"{TI}/w?u=http%3A%2F%2Fwww.ti.com%2Fa.pdf", "http://www.ti.com/a.pdf"),
+        # the embedded URL keeps its own query
+        (f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa%3Fid%3D7%26v%3D2", f"{TI}/a?id=7&v=2"),
+        # ...is URL-decoded once only
+        (f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa%2520b.pdf", f"{TI}/a%20b.pdf"),
+        # ...and loses its fragment
+        (f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf%23page%3D3", f"{TI}/a.pdf"),
+    ],
+)
+def test_embedded_url_is_unwrapped(url, expected):
+    assert server.find_rewrite(url) == (expected, "embedded_url")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # another host, a sibling subdomain, and two look-alikes
+        f"{TI}/w?u=https%3A%2F%2Fexample.com%2Fa.pdf",
+        f"{TI}/w?u=https%3A%2F%2Fdownloads.ti.com%2Fa.pdf",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com.example.org%2Fa.pdf",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%40example.org%2Fa.pdf",
+        # two URL-valued parameters: no way to tell which one is the target
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf&ref=https%3A%2F%2Fwww.ti.com%2Fb.pdf",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf&ref=https%3A%2F%2Fexample.com%2F",
+        # the outer link already names a PDF
+        f"{TI}/lit/ds/tps2552.pdf?ref=https%3A%2F%2Fwww.ti.com%2Fproduct%2FTPS2552",
+        f"{TI}/lit/ds/TPS2552.PDF?ref=https%3A%2F%2Fwww.ti.com%2Fproduct%2FTPS2552",
+        # not http(s), credentials, no host
+        f"{TI}/w?u=ftp%3A%2F%2Fwww.ti.com%2Fa.pdf",
+        f"{TI}/w?u=javascript%3Aalert(1)",
+        f"{TI}/w?u=https%3A%2F%2Fuser%3Apw%40www.ti.com%2Fa.pdf",
+        f"{TI}/w?u=https%3A%2F%2F%2Fa.pdf",
+        # a URL inside a longer value, before or after it
+        f"{TI}/w?u=see%20https%3A%2F%2Fwww.ti.com%2Fa.pdf",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf%20and%20more",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf+more",
+        f"{TI}/w?u=https%3A%2F%2Fwww.ti.com%5Ca.pdf",
+        # not absolute
+        f"{TI}/w?u=%2Flit%2Fa.pdf",
+        f"{TI}/w?u=%2F%2Fwww.ti.com%2Fa.pdf",
+        f"{TI}/w?u=www.ti.com%2Fa.pdf",
+        # in the fragment, not the query
+        f"{TI}/w#u=https://www.ti.com/a.pdf",
+        # the outer link is not http(s)
+        "ftp://www.ti.com/w?u=https%3A%2F%2Fwww.ti.com%2Fa.pdf",
+    ],
+)
+def test_embedded_url_is_not_unwrapped_when_in_doubt(url):
+    assert server.find_rewrite(url) is None
+    assert server.rewrite_url(url) is None
+
+
+def test_embedded_url_on_an_allowlisted_host_is_unwrapped(monkeypatch):
+    url = f"{TI}/w?u=https%3A%2F%2Fdownloads.ti.com%2Fa.pdf"
+    assert server.UNWRAP_ALLOWED_HOSTS == frozenset()  # ships empty
+    assert server.find_rewrite(url) is None
+
+    monkeypatch.setattr(server, "UNWRAP_ALLOWED_HOSTS", frozenset({"downloads.ti.com"}))
+
+    assert server.find_rewrite(url) == ("https://downloads.ti.com/a.pdf", "embedded_url")
+    assert server.find_rewrite(f"{TI}/w?u=https%3A%2F%2Fexample.com%2Fa.pdf") is None
+
+
+def test_doubly_wrapped_url_is_unwrapped_once():
+    middle = wrap(f"{TI}/w2", f"{TI}/a.pdf")
+    outer = wrap(f"{TI}/w1", middle)
+
+    assert server.rewrite_url(outer) == middle
+    assert server.rewrite_url(middle) == f"{TI}/a.pdf"  # it could be unwrapped again, but is not
+
+
+def test_site_rules_come_before_the_embedded_url_rule():
+    assert server.find_rewrite(TDK_A) == (TDK_B, "site_rule:TDK")
+    # A URL on a rule's host that is not the rule's shape is still open to the generic rule.
+    url = "https://product.tdk.com/en/redirect?to=https%3A%2F%2Fproduct.tdk.com%2Fa.pdf"
+    assert server.find_rewrite(url) == ("https://product.tdk.com/a.pdf", "embedded_url")
+
+
+def test_wrapper_alone_is_an_empty_page(mock, area, allow_loopback):
+    # What TI's wrapper gives a plain client: nothing to save and nothing to follow.
+    result = download(url=mock.url("/wrapper?distId=10"), filename="a.pdf")
+
+    assert result["status"] == "not_pdf"
+    assert "empty body" in result["message"]
+    assert result["rewritten_url"] is None and result["rewrite_step"] is None
+
+
+def test_wrapper_link_downloads_the_embedded_url_only(mock, area, allow_loopback):
+    inner = mock.url("/ok.pdf")
+    url = wrap(mock.url("/wrapper?distId=10"), inner)
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "saved"
+    assert result["requested_url"] == url
+    assert result["rewritten_url"] == inner
+    assert result["rewrite_step"] == "embedded_url"
+    assert result["final_url"] == inner
+    assert "attempts" not in result
+    assert mock.targets == ["/ok.pdf"]  # the wrapper itself was never requested
+    assert_browser_headers(mock.requests[0][1])
+    assert (area.default / "a.pdf").read_bytes() == PDF_BYTES
+    json.dumps(result)
+
+
+def test_doubly_wrapped_link_is_unwrapped_once_when_downloading(mock, area, allow_loopback):
+    middle = wrap(mock.url("/download"), mock.url("/other.pdf"), "u")
+    url = wrap(mock.url("/wrapper"), middle, "u")
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "saved"
+    assert result["rewritten_url"] == middle
+    assert mock.targets == [middle[len(mock.base):]]  # sent as it stands, "/other.pdf" never asked for
+    assert (area.default / "a.pdf").read_bytes() == PDF_BYTES
+
+
+def test_embedded_url_that_is_not_a_pdf_falls_back_to_the_original_once(mock, area, allow_loopback):
+    inner = mock.url("/html")
+    url = wrap(mock.url("/download"), inner, "next")
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "saved"
+    assert result["rewritten_url"] == inner
+    assert result["rewrite_step"] == "embedded_url"
+    assert result["final_url"] == url
+    assert mock.targets == ["/html", url[len(mock.base):]]
+    assert [(a["url"], a["step"], a["status"]) for a in result["attempts"]] == [
+        (inner, "embedded_url", "not_pdf"),
+        (url, "original", "saved"),
+    ]
+    assert "original URL" in result["message"] and "\n" not in result["message"]
+    assert (area.default / "a.pdf").read_bytes() == PDF_BYTES
+
+
+def test_embedded_url_and_wrapper_both_failing_reports_both(mock, area, allow_loopback):
+    url = wrap(mock.url("/wrapper"), mock.url("/html"))
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "not_pdf"
+    assert len(mock.targets) == 2  # the embedded URL, then the original once, and no more
+    assert [(a["step"], a["status"]) for a in result["attempts"]] == [
+        ("embedded_url", "not_pdf"),
+        ("original", "not_pdf"),
+    ]
+    assert all_files(area.allowed) == []
+
+
+def test_refused_embedded_url_gets_the_same_one_fallback_as_a_site_rule(mock, area, allow_loopback):
+    url = wrap(mock.url("/download"), mock.url("/forbidden"))
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "saved"
+    assert [(a["step"], a["http_status"]) for a in result["attempts"]] == [
+        ("embedded_url", 403),
+        ("original", 200),
+    ]
+    assert len(mock.targets) == 2
+    # The host is in cooldown afterwards, wrapper links included.
+    again = download(url=wrap(mock.url("/wrapper"), mock.url("/ok.pdf")), filename="b.pdf")
+    assert again["status"] == "cooldown"
+    assert again["rewrite_step"] == "embedded_url"
+    assert "attempts" not in again
+    assert len(mock.targets) == 2
+
+
+def test_embedded_url_on_another_host_is_not_followed(mock, area, allow_loopback, fake_dns, monkeypatch):
+    inner = mock.at("files.test", "/other.pdf")
+    url = wrap(mock.url("/download"), inner)
+
+    result = download(url=url, filename="a.pdf")
+
+    assert result["status"] == "saved"
+    assert result["rewritten_url"] is None and result["rewrite_step"] is None
+    assert mock.targets == [url[len(mock.base):]]  # sent as given
+    assert (area.default / "a.pdf").read_bytes() == PDF_BYTES
+
+    monkeypatch.setattr(server, "UNWRAP_ALLOWED_HOSTS", frozenset({"files.test"}))
+    result = download(url=url, filename="b.pdf")
+
+    assert result["rewritten_url"] == inner
+    assert mock.targets[-1] == "/other.pdf"
+    assert (area.default / "b.pdf").read_bytes() == OTHER_PDF_BYTES
+
+
+def test_site_rule_results_name_their_step(mock, area, allow_loopback, mock_rule):
+    saved = download(url=mock.url("/en/system/files?file=dam/doc/ok%20file.pdf"), filename="a.pdf")
+    assert saved["rewrite_step"] == "site_rule:mock"
+
+    fallback = download(url=mock.url("/fb/system/files?file=dam/gone.pdf"), filename="b.pdf")
+    assert fallback["rewrite_step"] == "site_rule:mock"
+    assert [a["step"] for a in fallback["attempts"]] == ["site_rule:mock", "original"]
+
+
+# --------------------------------------------------------------------------
+# Response headers in failures
+# --------------------------------------------------------------------------
+def test_not_pdf_reports_headers_and_never_follows_refresh(mock, area, allow_loopback):
+    result = download(url=mock.url("/refresh"), filename="a.pdf")
+
+    assert result["status"] == "not_pdf"
+    headers = result["response_headers"]
+    assert headers["Refresh"] == "0; url=/ok.pdf"
+    assert headers["Content-Length"] == "0"
+    assert headers["Server"].startswith("BaseHTTP")
+    assert set(headers) == {"Server", "Refresh", "Content-Length"}
+    assert mock.targets == ["/refresh"]  # reported only
+    assert all_files(area.allowed) == []
+    json.dumps(result)
+
+
+def test_http_error_reports_headers(mock, area, allow_loopback):
+    result = download(url=mock.url("/forbidden"), filename="a.pdf")
+
+    assert result["status"] == "http_error"
+    assert set(result["response_headers"]) == {"Server", "Content-Length"}
+
+
+def test_saved_result_has_no_response_headers(mock, area, allow_loopback):
+    assert "response_headers" not in download(url=mock.url("/ok.pdf"), filename="a.pdf")
+
+
+def test_failed_attempts_keep_their_response_headers(mock, area, allow_loopback):
+    result = download(url=wrap(mock.url("/download"), mock.url("/refresh")), filename="a.pdf")
+
+    first, second = result["attempts"]
+    assert first["response_headers"]["Refresh"] == "0; url=/ok.pdf"
+    assert "response_headers" not in second  # that one was saved
+
+
+def test_reported_headers_are_short_single_lines():
+    response = httpx.Response(
+        200, headers={"Server": "edge \t one" + "x" * 500, "Refresh": "  ", "X-Other": "no"}
+    )
+    headers = server._reported_headers(response)
+
+    assert set(headers) == {"Server"}  # blank and unlisted headers are left out
+    assert headers["Server"].startswith("edge one") and len(headers["Server"]) == 200
+    assert server._reported_headers(httpx.Response(200)) is None

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import httpcore
 import httpx
@@ -57,6 +57,9 @@ class Refused(Exception):
 # --------------------------------------------------------------------------
 # URL rewrites. Applied once to the requested URL, before any request is made.
 # If the rewritten URL fails, the original URL is tried once.
+#
+# Site rules come first. A generic rule for wrapper links (see "Embedded-URL
+# unwrap" below) is tried only when no site rule matched.
 #
 # To add a site: write a function that takes the split URL and returns the new
 # URL (or None when it is not a URL the rule handles), then add a RewriteRule
@@ -91,8 +94,52 @@ URL_REWRITES: list[RewriteRule] = [
 ]
 
 
-def rewrite_url(url: str) -> str | None:
-    """Return the rewritten URL if a rule matches, else None. May raise Refused."""
+# --------------------------------------------------------------------------
+# Embedded-URL unwrap: one generic rewrite for wrapper links that carry the real
+# URL in a query parameter. The case that prompted it is the TI link DigiKey
+# hands out,
+#   https://www.ti.com/general/docs/suppproductinfo.tsp?distId=10&gotoUrl=<encoded URL>
+# which answers a plain HTTP client with HTTP 200 and an empty page, so there is
+# no redirect to follow.
+#
+# It is tried only when no site rule above matched, it is applied once, and when
+# in doubt it does not apply: a wrong guess could save the wrong PDF.
+# --------------------------------------------------------------------------
+# Hosts an embedded URL may point to besides the wrapper's own host. Lower case.
+UNWRAP_ALLOWED_HOSTS: frozenset[str] = frozenset()
+EMBEDDED_URL_STEP = "embedded_url"
+_ABSOLUTE_HTTP = re.compile(r"https?://", re.IGNORECASE)
+
+
+def _unwrap_embedded_url(parts: SplitResult) -> str | None:
+    """<wrapper>?...&<name>=<absolute http(s) URL>  ->  that URL, or None."""
+    if parts.scheme.lower() not in ("http", "https") or not parts.query:
+        return None
+    if parts.path.lower().endswith(".pdf"):
+        return None  # a link that already names a PDF is sent as given
+    # parse_qsl URL-decodes each value once; the result is never decoded again.
+    values = [value for _, value in parse_qsl(parts.query, keep_blank_values=True)]
+    found = [value for value in values if _ABSOLUTE_HTTP.match(value)]
+    if len(found) != 1:
+        return None  # none, or several with no way to tell which one is the target
+    inner = found[0].split("#", 1)[0]  # a fragment is dropped
+    if any(ch.isspace() or not ch.isprintable() or ch == "\\" for ch in inner):
+        return None  # a URL followed by other text, or one that needs guessing
+    try:
+        host, _ = _check_url_syntax(inner)
+    except Refused:
+        return None
+    host = host.lower()
+    if host != (parts.hostname or "").lower() and host not in UNWRAP_ALLOWED_HOSTS:
+        return None
+    return inner
+
+
+def find_rewrite(url: str) -> tuple[str, str] | None:
+    """Return (rewritten URL, step name) if a rewrite applies, else None. May raise Refused.
+
+    The step name is "site_rule:<site>" for a rule in URL_REWRITES, or "embedded_url".
+    """
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
@@ -102,8 +149,17 @@ def rewrite_url(url: str) -> str | None:
         if host == rule.host:
             rewritten = rule.rewrite(parts)
             if rewritten and rewritten != url:
-                return rewritten
+                return rewritten, f"site_rule:{rule.site}"
+    unwrapped = _unwrap_embedded_url(parts)
+    if unwrapped and unwrapped != url:
+        return unwrapped, EMBEDDED_URL_STEP
     return None
+
+
+def rewrite_url(url: str) -> str | None:
+    """Return the rewritten URL if a rewrite applies, else None. May raise Refused."""
+    found = find_rewrite(url)
+    return found[0] if found else None
 
 
 DEFAULT_MAX_MB = 50.0
@@ -114,6 +170,9 @@ PDF_MAGIC = b"%PDF-"
 CHUNK_SIZE = 64 * 1024
 SNIFF_BYTES = 64 * 1024  # how much of a non-PDF body is read to describe it
 SNIPPET_CHARS = 200
+# Response headers copied into a not_pdf or http_error result, when the server sent them.
+# They often say what answered (a CDN or firewall) and whether a redirect was meant.
+REPORTED_HEADERS = ("Server", "Refresh", "Content-Length")
 MAX_STEM_CHARS = 150
 FALLBACK_NAME = "datasheet.pdf"
 PAGE_COUNT_TIMEOUT_S = 10.0
@@ -492,6 +551,16 @@ def describe_body(data: bytes, encoding: str | None) -> tuple[str | None, str | 
     body = re.sub(r"(?s)<[^>]*>", " ", body)
     snippet = _squash(html.unescape(body))[:SNIPPET_CHARS]
     return None, snippet or None
+
+
+def _reported_headers(response: httpx.Response) -> dict[str, str] | None:
+    """The REPORTED_HEADERS the server sent, each as one short line; None if it sent none."""
+    out: dict[str, str] = {}
+    for name in REPORTED_HEADERS:
+        value = _squash(response.headers.get(name) or "")[:SNIPPET_CHARS]
+        if value:
+            out[name] = value
+    return out or None
 
 
 def _body_note(title: str | None, snippet: str | None) -> str:
@@ -880,6 +949,7 @@ async def _save_response(
             f"HTTP {http_status} from {final_url} ({_body_note(title, snippet)}).",
             page_title=title,
             text_snippet=snippet,
+            response_headers=_reported_headers(response),
             **info,
         )
 
@@ -911,6 +981,7 @@ async def _save_response(
             f"{_body_note(title, snippet)}. Nothing was saved.",
             page_title=title,
             text_snippet=snippet,
+            response_headers=_reported_headers(response),
             **info,
         )
     if len(head) > cfg.max_bytes:
@@ -1080,20 +1151,31 @@ async def _attempt(
 _FALLBACK_STATUSES = ("http_error", "not_pdf", "error")
 
 
-def _attempt_summary(url: str, result: dict[str, Any]) -> dict[str, Any]:
-    keys = ("status", "http_status", "content_type", "final_url", "retry_after_s", "message")
-    return {"url": url, **{k: result[k] for k in keys if k in result}}
+def _attempt_summary(url: str, step: str, result: dict[str, Any]) -> dict[str, Any]:
+    keys = (
+        "status", "http_status", "content_type", "final_url", "response_headers",
+        "retry_after_s", "message",
+    )
+    return {"url": url, "step": step, **{k: result[k] for k in keys if k in result}}
 
 
 def _with_urls(
-    result: dict[str, Any], requested: str, rewritten: str | None, waited_s: float = 0.0
+    result: dict[str, Any],
+    requested: str,
+    rewrite: tuple[str, str] | None,
+    waited_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Put the fields every result carries around the outcome of the call."""
+    """Put the fields every result carries around the outcome of the call.
+
+    rewrite: (rewritten URL, step name) as find_rewrite returned it, or None.
+    """
     rest = {k: v for k, v in result.items() if k not in ("status", "retry_after_s", "message")}
+    rewritten, step = rewrite or (None, None)
     return {
         "status": result["status"],
         "requested_url": requested,
-        "rewritten_url": rewritten,  # null when no rewrite rule matched
+        "rewritten_url": rewritten,  # null when no rewrite applied
+        "rewrite_step": step,  # which rewrite produced it: "site_rule:<site>" or "embedded_url"
         **rest,
         "retry_after_s": result.get("retry_after_s"),  # null unless there is something to wait for
         "waited_s": round(waited_s, 2),  # seconds slept to keep requests to one host apart
@@ -1106,40 +1188,49 @@ async def _download(
 ) -> dict[str, Any]:
     cfg = load_config()
     url = (url or "").strip()
-    rewritten: str | None = None
+    rewrite: tuple[str, str] | None = None  # (rewritten URL, step name)
     try:
         target_folder = resolve_folder(folder, cfg)
         _check_url_syntax(url)
-        rewritten = rewrite_url(url)
+        rewrite = find_rewrite(url)  # applied once; the rewritten URL is never rewritten again
         target: Path | None = None
         if filename is not None and filename.strip():
             target = target_folder / sanitize_filename(filename)
             if target.is_dir():
                 result = _result("error", f"{target} is a folder, not a file.", path=str(target))
-                return _with_urls(result, url, rewritten)
+                return _with_urls(result, url, rewrite)
             if target.exists() and not overwrite:
                 # No network request needed.
-                return _with_urls(_existing_file_result(target), url, rewritten)
+                return _with_urls(_existing_file_result(target), url, rewrite)
     except Refused as exc:
-        return _with_urls(_result("refused", str(exc)), url, rewritten)
+        return _with_urls(_result("refused", str(exc)), url, rewrite)
     except OSError as exc:
-        return _with_urls(_result("error", f"File error: {exc}"), url, rewritten)
+        return _with_urls(_result("error", f"File error: {exc}"), url, rewrite)
 
     call = _Call()
-    result = await _attempt(rewritten or url, target_folder, target, overwrite, cfg, call)
-    if rewritten and result["status"] in _FALLBACK_STATUSES:
+    if rewrite is None:
+        result = await _attempt(url, target_folder, target, overwrite, cfg, call)
+        return _with_urls(result, url, None, call.waited_s)
+
+    rewritten, step = rewrite
+    log.info("%s rewrite: fetching %s", step, rewritten)
+    result = await _attempt(rewritten, target_folder, target, overwrite, cfg, call)
+    if result["status"] in _FALLBACK_STATUSES:
         first = result
         log.info("rewritten URL gave %s; trying the original URL once", first["status"])
         # This one try may go ahead even if the first attempt just put the host in cooldown.
         result = await _attempt(
             url, target_folder, target, overwrite, cfg, call, frozenset(call.cooled_hosts)
         )
-        result["attempts"] = [_attempt_summary(rewritten, first), _attempt_summary(url, result)]
+        result["attempts"] = [
+            _attempt_summary(rewritten, step, first),
+            _attempt_summary(url, "original", result),
+        ]
         why = f"HTTP {first['http_status']}" if "http_status" in first else first["status"]
         result["message"] = (
             f"Rewritten URL failed ({why}), so the original URL was tried: {result['message']}"
         )
-    return _with_urls(result, url, rewritten, call.waited_s)
+    return _with_urls(result, url, rewrite, call.waited_s)
 
 
 # --------------------------------------------------------------------------
@@ -1170,6 +1261,9 @@ async def download_pdf(
                      link); includes http_status, content_type, final_url and the page
                      title or the first 200 characters of text. Nothing is saved.
         http_error - HTTP status outside 2xx.
+                     not_pdf and http_error also carry "response_headers" (Server, Refresh,
+                     Content-Length, when sent) as a clue to what answered. They are only
+                     reported: a Refresh header or a link in a page is never followed.
         too_large  - larger than the configured size limit.
         refused    - folder outside the allowed roots, or a URL that is not allowed.
         throttled  - a rate limit was reached; no request was made. Try again after
@@ -1184,9 +1278,13 @@ async def download_pdf(
     the same site are spaced a few seconds apart, so several downloads from one site are slow
     on purpose. See rate_status for the limits.
 
-    Every result also has "requested_url" (the URL as given) and "rewritten_url" (the URL
-    actually tried first when a built-in rewrite rule for that site matched, else null).
-    If the rewritten URL failed and the original was tried, "attempts" lists both.
+    Every result also has "requested_url" (the URL as given), "rewritten_url" (the URL
+    actually tried first when a built-in rewrite applied, else null) and "rewrite_step"
+    (which rewrite that was, else null): "site_rule:<site>" for a rule written for one site,
+    or "embedded_url" when the link was a wrapper that carried the real URL in a query
+    parameter, on the same site, such as "...?gotoUrl=https%3A%2F%2F...". Pass such wrapper
+    links as given; do not unwrap them by hand. If the rewritten URL failed and the original
+    was tried, "attempts" lists both, each with the "step" that produced it.
     """
     result = await _download(url, filename, folder, overwrite)
     log.info("download_pdf %s -> %s: %s", url, result["status"], result["message"])
